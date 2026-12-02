@@ -1,11 +1,11 @@
-name: Publish Lift Web
+name: Publish LIFT
 
 on:
   workflow_dispatch:
     inputs:
       source_run_id:
-        description: Run ID from Build Lift Web for Pages in lift-web
-        required: true
+        description: Optional web build run ID. Defaults to the latest successful build on main.
+        required: false
         type: string
 
 permissions:
@@ -19,10 +19,23 @@ jobs:
   package:
     runs-on: ubuntu-latest
     steps:
-      - name: Validate source run ID
+      - name: Select web build
+        id: web-build
         env:
+          GH_TOKEN: ${{ secrets.LIFT_WEB_ARTIFACT_TOKEN }}
           SOURCE_RUN_ID: ${{ inputs.source_run_id }}
-        run: '[[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]'
+        run: |
+          run_id="$SOURCE_RUN_ID"
+          if [[ -z "$run_id" ]]; then
+            run_id="$(gh api 'repos/PC-922/lift-web/actions/workflows/build-pages.yml/runs?branch=main&status=success&per_page=100' \
+              --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | max_by(.run_number) | .id // empty')"
+          fi
+          if [[ ! "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::No successful Lift Web Pages build was found on main, or the supplied run ID is invalid."
+            exit 1
+          fi
+          echo "Publishing Lift Web from run $run_id"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: PC-922/lift-landing
@@ -34,7 +47,7 @@ jobs:
           name: lift-web-production
           path: _site/web
           repository: PC-922/lift-web
-          run-id: ${{ inputs.source_run_id }}
+          run-id: ${{ steps.web-build.outputs.run_id }}
           github-token: ${{ secrets.LIFT_WEB_ARTIFACT_TOKEN }}
       - name: Verify Pages entry points
         run: |
