@@ -87,6 +87,8 @@ jobs:
           node -e "const m = require('node:fs').readFileSync('_site/web/manifest.webmanifest'); if (JSON.parse(m).scope !== '/lift/web/') process.exit(1)"
           cp landing/index.html landing/styles.css landing/legal.css _site/
           cp -R landing/assets landing/src landing/privacy landing/privacy-web landing/support _site/
+      - name: Mark this deployment
+        run: printf '%s\n' "$GITHUB_RUN_ID" > _site/deployment.txt
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
@@ -103,6 +105,89 @@ jobs:
     steps:
       - uses: actions/deploy-pages@v4
         id: deployment
+  smoke-test:
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Verify the public landing and web
+        run: |
+          python3 - <<'PY'
+          import os
+          import time
+          from html.parser import HTMLParser
+          from urllib.parse import urljoin, urlsplit
+          from urllib.request import Request, urlopen
+
+          BASE = "https://pc-922.github.io/lift/"
+          WEB = urljoin(BASE, "web/")
+          RUN_ID = os.environ["GITHUB_RUN_ID"]
+
+
+          class EntryAssets(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.assets = {"CSS": set(), "JS": set()}
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == "link" and "stylesheet" in (attrs.get("rel") or "").lower().split():
+                      if attrs.get("href"):
+                          self.assets["CSS"].add(attrs["href"])
+                  if tag == "script" and attrs.get("src"):
+                      self.assets["JS"].add(attrs["src"])
+
+
+          def get(url, types, *, full=False):
+              request = Request(url, headers={"Cache-Control": "no-cache"})
+              with urlopen(request, timeout=10) as response:
+                  if response.status != 200 or response.geturl() != url:
+                      raise ValueError(f"{url}: unexpected status or redirect ({response.status})")
+                  mime = response.headers.get_content_type()
+                  if mime not in types:
+                      raise ValueError(f"{url}: unexpected content type {mime}")
+                  body = response.read() if full else response.read(1)
+                  if not body:
+                      raise ValueError(f"{url}: empty response")
+                  return body
+
+
+          def verify_page(page):
+              parser = EntryAssets()
+              html = get(f"{page}?deploy={RUN_ID}", {"text/html"}, full=True)
+              parser.feed(html.decode("utf-8"))
+              parser.close()
+              mime_types = {"CSS": {"text/css"}, "JS": {"text/javascript", "application/javascript"}}
+              for kind, references in parser.assets.items():
+                  local_urls = set()
+                  for reference in references:
+                      target = urlsplit(urljoin(page, reference))
+                      if target.netloc == urlsplit(BASE).netloc and target.scheme == "https":
+                          if not target.path.startswith(urlsplit(page).path):
+                              raise ValueError(f"{page}: {kind} outside site path: {target.path}")
+                          local_urls.add(target._replace(fragment="").geturl())
+                  if not local_urls:
+                      raise ValueError(f"{page}: no local {kind} entry point found")
+                  for url in sorted(local_urls):
+                      get(url, mime_types[kind])
+              print(f"OK: {page} and its CSS/JS entry points", flush=True)
+
+
+          for attempt in range(1, 7):
+              try:
+                  marker = get(f"{BASE}deployment.txt?deploy={RUN_ID}", {"text/plain"}, full=True)
+                  if marker.decode("ascii").strip() != RUN_ID:
+                      raise ValueError("The new deployment is not live yet")
+                  verify_page(BASE)
+                  verify_page(WEB)
+                  break
+              except (OSError, ValueError) as error:
+                  print(f"Attempt {attempt}/6: {error}", flush=True)
+                  if attempt == 6:
+                      raise SystemExit(1) from None
+                  time.sleep(10)
+          PY
   save-web:
     needs: [package, deploy]
     if: needs.package.outputs.web_run_id != ''
