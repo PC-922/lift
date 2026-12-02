@@ -124,7 +124,7 @@ jobs:
         run: |
           git fetch --depth=1 origin '+refs/heads/*:refs/remotes/origin/*'
           if git show-ref --verify --quiet refs/remotes/origin/web-production; then
-            git switch -c web-production --track origin/web-production
+            git switch -C web-production origin/web-production
           else
             git switch --orphan web-production
           fi
